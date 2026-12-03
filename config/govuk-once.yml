@@ -10,3 +10,4 @@ ai-govuk-chat-devs:
     - govuk-chat-v2
     - govuk-chat-v2-experiments
     - govuk-chat-v2-private
+    - govuk-chat-v2-sbx-env
