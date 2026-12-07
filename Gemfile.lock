@@ -78,7 +78,7 @@ GEM
       pry (>= 0.13, < 0.17)
     public_suffix (7.1.0)
     racc (1.8.1)
-    rack (3.2.8)
+    rack (3.2.9)
     rainbow (3.1.1)
     rake (13.4.2)
     regexp_parser (2.13.4)
