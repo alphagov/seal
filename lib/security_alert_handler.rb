@@ -40,15 +40,37 @@ private
     alerts
   end
 
+  # One org-wide query (a single page for GOV.UK's volume) instead of one call
+  # per repo, most of which fail with 403/404 where code scanning isn't enabled.
   def fetch_code_scanning_alerts_count
-    @repos.sum do |repo|
-      response = @github.get("https://api.github.com/repos/#{@organisation}/#{repo}/code-scanning/alerts", accept: "application/vnd.github+json")
-      response.count { |alert| alert[:state] == "open" }
-    rescue StandardError => e
-      @github_api_errors += 1
-      puts "Error fetching code scanning alerts for repo #{repo}: #{e.message}"
-      0
-    end
+    counts = org_code_scanning_counts
+    return @repos.sum { |repo| counts.fetch(repo, 0) } if counts
+
+    @repos.sum { |repo| repo_code_scanning_alerts_count(repo) }
+  end
+
+  # Returns { repo name => open alert count }, or nil if the token can't read
+  # org-level alerts, in which case the caller falls back to per-repo queries.
+  def org_code_scanning_counts
+    alerts = @github.paginate(
+      "https://api.github.com/orgs/#{@organisation}/code-scanning/alerts",
+      accept: "application/vnd.github+json",
+      state: "open",
+      per_page: 100,
+    )
+    alerts.each_with_object(Hash.new(0)) { |alert, counts| counts[alert[:repository][:name]] += 1 }
+  rescue StandardError => e
+    puts "Error fetching org-wide code scanning alerts, falling back to per-repo queries: #{e.message}"
+    nil
+  end
+
+  def repo_code_scanning_alerts_count(repo)
+    response = @github.get("https://api.github.com/repos/#{@organisation}/#{repo}/code-scanning/alerts", accept: "application/vnd.github+json")
+    response.count { |alert| alert[:state] == "open" }
+  rescue StandardError => e
+    @github_api_errors += 1
+    puts "Error fetching code scanning alerts for repo #{repo}: #{e.message}"
+    0
   end
 
   def parse_security_alert(alert, repo)

@@ -1,8 +1,27 @@
 require "octokit"
+require "time"
 require "yaml"
 require_relative "security_alert_handler"
 
 class GithubFetcher
+  # GraphQL requests are batched per repo; keep each query comfortably
+  # inside GitHub's node limit.
+  GRAPHQL_BATCH_SIZE = 25
+
+  OPEN_PR_FIELDS = <<~GRAPHQL.freeze
+    comments(first: 100) { totalCount nodes { body } }
+    reviewThreads(first: 100) { nodes { comments { totalCount } } }
+    approvals: reviews(states: APPROVED, first: 1) { totalCount }
+    readyForReview: timelineItems(itemTypes: [READY_FOR_REVIEW_EVENT], last: 1) {
+      nodes { ... on ReadyForReviewEvent { createdAt } }
+    }
+  GRAPHQL
+
+  MERGED_PR_FIELDS = "mergedBy { login }".freeze
+
+  # Used when details can't be fetched, so one bad batch doesn't lose the PR.
+  NO_DETAILS = { comments_count: 0, thumbs_up: 0, approved: false, marked_ready_for_review_at: nil }.freeze
+
   def initialize(team, dependency_prs: false)
     @organisation = ENV["SEAL_ORGANISATION"]
     @github = Octokit::Client.new(access_token: ENV["GITHUB_TOKEN"])
@@ -20,11 +39,14 @@ class GithubFetcher
   end
 
   def list_pull_requests
-    fetch_all_prs(:open)
+    prs = fetch_all_prs(:open)
       .reject { |pr| hidden?(pr) }
-      .map { |pr| present_pull_request(pr) }
+      .select { |pr| dependency_pr?(pr) == @dependency_prs }
+    details = fetch_open_pr_details(prs)
+
+    prs
+      .map { |pr| present_pull_request(pr, details[pr_key(pr)] || NO_DETAILS) }
       .sort_by { |pr| pr[:date] }.reverse
-      .filter { |pr| @dependency_prs == (pr[:author].include?("dependabot") || pr[:branch].start_with?("renovate")) }
   rescue StandardError => e
     puts "Error listing pull requests: #{e.message}"
     []
@@ -43,18 +65,11 @@ class GithubFetcher
         pr.user.login.include?("dependabot")
     end
 
-    merged_prs_full = merged_prs.map { |pr|
-      repo = pr.base.repo.name
-      begin
-        github.pull_request("#{organisation}/#{repo}", pr.number)
-      rescue StandardError => e
-        puts "Error fetching full PR #{pr.number} from #{repo}: #{e.message}"
-        nil
-      end
-    }.compact
+    merged_by = fetch_pr_details(merged_prs, MERGED_PR_FIELDS)
+    merged_prs_full = merged_prs.filter_map { |pr| merged_by[pr_key(pr)] }
 
     total  = merged_prs_full.size
-    auto   = merged_prs_full.count { |pr| pr.merged_by&.login == "govuk-ci" }
+    auto   = merged_prs_full.count { |pr| pr.dig(:mergedBy, :login) == "govuk-ci" }
     manual = total - auto
 
     {
@@ -111,7 +126,7 @@ private
     end
   end
 
-  def present_pull_request(pull_request)
+  def present_pull_request(pull_request, details)
     repo = pull_request.base.repo.name
     security_label = @dependency_prs && @include_security_alerts ? @security_alert_handler.label_for_branch(pull_request.head.ref, pull_request.title, @repo_security_alerts[repo]) : nil
 
@@ -121,43 +136,66 @@ private
       author: pull_request.user.login,
       repo:,
       branch: pull_request.head.ref,
-      comments_count: count_comments(pull_request, repo),
-      thumbs_up: count_thumbs_up(pull_request, repo),
-      approved: approved?(pull_request, repo),
       updated: Date.parse(pull_request.updated_at.to_s),
       created: Date.parse(pull_request.created_at.to_s),
-      marked_ready_for_review_at: marked_ready_for_review_at(pull_request, repo)&.to_date,
       labels: labels(pull_request),
       security_label:,
+      **details,
     }
   rescue StandardError => e
     puts "Error presenting pull request #{pull_request.html_url}: #{e.message}"
     {}
   end
 
-  def count_comments(pull_request, repo)
-    pr = github.pull_request("#{organisation}/#{repo}", pull_request.number)
-    pr.review_comments + pr.comments
-  rescue StandardError => e
-    puts "Error counting comments for PR #{pull_request.html_url}: #{e.message}"
-    0
+  def dependency_pr?(pull_request)
+    pull_request.user.login.include?("dependabot") || pull_request.head.ref.start_with?("renovate")
   end
 
-  def count_thumbs_up(pull_request, repo)
-    response = github.issue_comments("#{organisation}/#{repo}", pull_request.number)
-    comments_string = response.map(&:body).join
-    comments_string.scan(/:\+1:/).count
-  rescue StandardError => e
-    puts "Error counting thumbs up for PR #{pull_request.html_url}: #{e.message}"
-    0
+  def pr_key(pull_request)
+    [pull_request.base.repo.name, pull_request.number]
   end
 
-  def approved?(pull_request, repo)
-    reviews = github.get("repos/#{organisation}/#{repo}/pulls/#{pull_request.number}/reviews")
-    reviews.any? { |review| review.state == "APPROVED" }
-  rescue StandardError => e
-    puts "Error checking approval for PR #{pull_request.html_url}: #{e.message}"
-    false
+  # Comments, thumbs up, approval and ready-for-review time for every PR, via
+  # GraphQL rather than four REST calls per PR.
+  def fetch_open_pr_details(prs)
+    fetch_pr_details(prs, OPEN_PR_FIELDS).transform_values do |data|
+      {
+        comments_count: data.dig(:comments, :totalCount).to_i + data[:reviewThreads][:nodes].sum { |t| t.dig(:comments, :totalCount).to_i },
+        thumbs_up: data[:comments][:nodes].sum { |c| c[:body].to_s.scan(/:\+1:/).count },
+        approved: data.dig(:approvals, :totalCount).to_i.positive?,
+        marked_ready_for_review_at: ready_for_review_date(data),
+      }
+    end
+  end
+
+  def ready_for_review_date(data)
+    created_at = data.dig(:readyForReview, :nodes)&.filter_map { |event| event[:createdAt] }&.max
+    created_at && Time.iso8601(created_at).to_date
+  end
+
+  # Returns { [repo, number] => pull request fields hash }. PRs in a batch that
+  # fails are left out, so callers fall back to defaults for them.
+  def fetch_pr_details(prs, fields)
+    prs.group_by { |pr| pr.base.repo.name }.each_with_object({}) do |(repo, repo_prs), details|
+      repo_prs.each_slice(GRAPHQL_BATCH_SIZE) do |batch|
+        repository = graphql_repository(repo, batch, fields)
+        batch.each do |pr|
+          data = repository && repository[:"pr_#{pr.number}"]
+          details[[repo, pr.number]] = data if data
+        end
+      rescue StandardError => e
+        puts "Error fetching details for #{repo} PRs #{batch.map(&:number).join(', ')}: #{e.message}"
+      end
+    end
+  end
+
+  def graphql_repository(repo, prs, fields)
+    selections = prs.map { |pr| "pr_#{pr.number}: pullRequest(number: #{pr.number.to_i}) { #{fields} }" }
+    query = "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { #{selections.join(' ')} } }"
+    response = github.post("/graphql", { query:, variables: { owner: organisation, name: repo } }.to_json).to_h
+    raise response[:errors].map { |e| e[:message] }.join("; ") if response[:errors]&.any? && response.dig(:data, :repository).nil?
+
+    response.dig(:data, :repository)
   end
 
   def labels(pull_request)

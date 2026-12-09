@@ -49,6 +49,9 @@ RSpec.describe SecurityAlertHandler do
     ]
   end
 
+  let(:org_alerts) { [] }
+  let(:org_alerts_error) { nil }
+
   before do
     repos.each do |repo|
       allow(github).to receive(:get).with(
@@ -66,11 +69,18 @@ RSpec.describe SecurityAlertHandler do
       ])
     end
 
+    allow(github).to receive(:paginate) do
+      raise org_alerts_error if org_alerts_error
+
+      org_alerts
+    end
     allow(handler).to receive(:fetch_security_alerts).and_return(sample_alerts)
   end
 
   describe "#security_alerts_count" do
     context "when GitHub API errors occur" do
+      let(:org_alerts_error) { StandardError.new("API error") }
+
       before do
         allow(github).to receive(:get).and_raise(StandardError.new("API error"))
       end
@@ -188,6 +198,63 @@ RSpec.describe SecurityAlertHandler do
       it "returns nil" do
         label = handler.label_for_branch(branch, title, alerts_for_repo)
         expect(label).to be_nil
+      end
+    end
+  end
+
+  describe "#code_scanning_alerts_count" do
+    context "when the org-wide endpoint is readable" do
+      let(:org_alerts) do
+        [
+          { repository: { name: "repo1" } },
+          { repository: { name: "repo1" } },
+          { repository: { name: "repo2" } },
+          { repository: { name: "not-in-this-team" } },
+        ]
+      end
+
+      it "counts open alerts for this team's repos only" do
+        expect(handler.code_scanning_alerts_count).to eq(3)
+      end
+
+      it "asks only for open alerts, from the org endpoint, once" do
+        handler
+
+        expect(github).to have_received(:paginate).with(
+          "https://api.github.com/orgs/test-org/code-scanning/alerts",
+          hash_including(state: "open"),
+        ).once
+      end
+
+      it "makes no per-repo code scanning calls" do
+        handler
+
+        expect(github).not_to have_received(:get).with(%r{/code-scanning/alerts}, anything)
+      end
+
+      it "doesn't count repos without code scanning as errors" do
+        expect(handler.github_api_errors).to eq(0)
+      end
+    end
+
+    context "when the token can't read org-wide alerts" do
+      let(:org_alerts_error) { Octokit::Forbidden.new }
+
+      it "falls back to counting open alerts repo by repo" do
+        expect(handler.code_scanning_alerts_count).to eq(2)
+      end
+
+      it "doesn't count the failed org-wide call as an API error" do
+        expect(handler.github_api_errors).to eq(0)
+      end
+
+      it "counts failing per-repo calls as API errors" do
+        allow(github).to receive(:get).with(%r{repo1/code-scanning/alerts}, anything).and_raise(Octokit::NotFound)
+
+        handler = described_class.new(github, organisation, repos)
+
+        expect(handler.code_scanning_alerts_count).to eq(1)
+        expect(handler.github_api_errors).to eq(1)
       end
     end
   end
