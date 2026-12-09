@@ -8,7 +8,6 @@ on:
 
 env:
   SEAL_ORGANISATION: alphagov
-  GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
   SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
 
 jobs:
