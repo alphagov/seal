@@ -37,8 +37,8 @@ jobs:
           webhook-type: incoming-webhook
           payload: |
             {
-              "channel": "#govuk-platform-support",
-              "username": "Platform Alerts",
+              "channel": "#govuk-developers",
+              "username": "Developer Alerts",
               "text": "The <https://github.com/alphagov/govuk-developer-docs/blob/main/data/repos.yml|Developer Docs repo list> is out of sync with the repos tagged as 'govuk' in GitHub.",
               "blocks": [
                 {
