@@ -124,43 +124,37 @@ RSpec.describe GithubFetcher do
            labels: [])
   end
 
-  let(:comments_2266) do
-    [
-      "You should add more seal images on the front end",
-      "Sure! I have done it now",
-      "LGTM :+1:",
-    ].map { |body| double(Sawyer::Resource, body:) }
-  end
-
-  let(:comments_2248) do
-    [
-      "Could you embed a seal song?",
-      "Sure! Please send me the recording",
-    ].map { |body| double(Sawyer::Resource, body:) }
-  end
-
-  let(:comments_2295) do
-    []
-  end
-
-  let(:reviews_2248) do
-    [
-      double(Sawyer::Resource, state: "APPROVED"),
-    ]
-  end
-
-  let(:reviews_2266) { [] }
-
-  let(:reviews_2295) { [] }
-
-  let(:timeline_2248) { [] }
-
-  let(:timeline_2266) { [] }
-
-  let(:timeline_2295) do
-    [
-      double(Sawyer::Resource, created_at: Time.new(2015, 7, 18, 2, 0, 44, "UTC"), event: "ready_for_review"),
-    ]
+  # GraphQL payloads for each PR, keyed by PR number.
+  let(:graphql_prs) do
+    {
+      2266 => {
+        comments: { totalCount: 0,
+                    nodes: [
+                      { body: "You should add more seal images on the front end" },
+                      { body: "Sure! I have done it now" },
+                      { body: "LGTM :+1:" },
+                    ] },
+        reviewThreads: { nodes: [{ comments: { totalCount: 1 } }] },
+        approvals: { totalCount: 0 },
+        readyForReview: { nodes: [] },
+      },
+      2248 => {
+        comments: { totalCount: 4,
+                    nodes: [
+                      { body: "Could you embed a seal song?" },
+                      { body: "Sure! Please send me the recording" },
+                    ] },
+        reviewThreads: { nodes: [{ comments: { totalCount: 1 } }] },
+        approvals: { totalCount: 1 },
+        readyForReview: { nodes: [] },
+      },
+      2295 => {
+        comments: { totalCount: 0, nodes: [] },
+        reviewThreads: { nodes: [] },
+        approvals: { totalCount: 0 },
+        readyForReview: { nodes: [{ createdAt: "2015-07-18T02:00:44Z" }] },
+      },
+    }
   end
 
   let(:titles) { github_fetcher.list_pull_requests.map { |pr| pr[:title] } }
@@ -183,22 +177,10 @@ RSpec.describe GithubFetcher do
       "alphagov/content-store", { state: :open, sort: :updated, direction: :desc, per_page: 50 }
     ).and_return([pull_2295])
 
-    allow(fake_octokit_client).to receive(:issue_comments).with(whitehall_repo_name, 2266).and_return(comments_2266)
-    allow(fake_octokit_client).to receive(:issue_comments).with(govuk_docker_repo_name,
-                                                                2248).and_return(comments_2248)
-    allow(fake_octokit_client).to receive(:issue_comments).with(content_store_repo_name, 2295).and_return(comments_2295)
-
-    allow(fake_octokit_client).to receive(:pull_request).with(govuk_docker_repo_name, 2248).and_return(pull_2248)
-    allow(fake_octokit_client).to receive(:pull_request).with(whitehall_repo_name, 2266).and_return(pull_2266)
-    allow(fake_octokit_client).to receive(:pull_request).with(content_store_repo_name, 2295).and_return(pull_2295)
-
-    allow(fake_octokit_client).to receive(:get).with(%r{repos/alphagov/[\w-]+/pulls/2248/reviews}).and_return(reviews_2248)
-    allow(fake_octokit_client).to receive(:get).with(%r{repos/alphagov/[\w-]+/pulls/2266/reviews}).and_return(reviews_2266)
-    allow(fake_octokit_client).to receive(:get).with(%r{repos/alphagov/[\w-]+/pulls/2295/reviews}).and_return(reviews_2295)
-
-    allow(fake_octokit_client).to receive(:get).with(%r{repos/alphagov/[\w-]+/issues/2248/timeline}).and_return(timeline_2248)
-    allow(fake_octokit_client).to receive(:get).with(%r{repos/alphagov/[\w-]+/issues/2266/timeline}).and_return(timeline_2266)
-    allow(fake_octokit_client).to receive(:get).with(%r{repos/alphagov/[\w-]+/issues/2295/timeline}).and_return(timeline_2295)
+    allow(fake_octokit_client).to receive(:post).with("/graphql", kind_of(String)) do |_path, body|
+      numbers = JSON.parse(body)["query"].scan(/pr_(\d+):/).flatten.map(&:to_i)
+      { data: { repository: numbers.to_h { |number| [:"pr_#{number}", graphql_prs.fetch(number)] } } }
+    end
 
     allow(fake_octokit_client).to receive(:get).with(
       "https://api.github.com/repos/alphagov/whitehall/dependabot/alerts",
@@ -355,14 +337,11 @@ RSpec.describe GithubFetcher do
              draft: false)
     end
 
-    let(:full_pr_111) do
-      double(Sawyer::Resource,
-             merged_by: double(Sawyer::Resource, login: "govuk-ci"))
-    end
-
-    let(:full_pr_222) do
-      double(Sawyer::Resource,
-             merged_by: double(Sawyer::Resource, login: "alice"))
+    let(:graphql_prs) do
+      {
+        111 => { mergedBy: { login: "govuk-ci" } },
+        222 => { mergedBy: { login: "alice" } },
+      }
     end
 
     before do
@@ -380,9 +359,6 @@ RSpec.describe GithubFetcher do
         "alphagov/content-store",
         { state: :closed, sort: :updated, direction: :desc, per_page: 50 },
       ).and_return([])
-
-      allow(fake_octokit_client).to receive(:pull_request).with(whitehall_repo_name, 111).and_return(full_pr_111)
-      allow(fake_octokit_client).to receive(:pull_request).with(govuk_docker_repo_name, 222).and_return(full_pr_222)
     end
 
     it "returns totals and splits auto vs manual merges for Dependabot PRs merged yesterday" do
@@ -393,6 +369,97 @@ RSpec.describe GithubFetcher do
       expect(stats[:manual]).to eq(1)
       expect(stats[:auto_percentage]).to eq(50)
       expect(stats[:manual_percentage]).to eq(50)
+    end
+
+    it "fetches who merged the PRs with one GraphQL call per repo, not one REST call per PR" do
+      expect(fake_octokit_client).not_to receive(:pull_request)
+
+      github_fetcher.dependency_prs_merged_yesterday
+
+      expect(fake_octokit_client).to have_received(:post).with("/graphql", kind_of(String)).twice
+    end
+
+    it "leaves out PRs whose details could not be fetched" do
+      allow(fake_octokit_client).to receive(:post).with("/graphql", kind_of(String)).and_raise(StandardError, "boom")
+
+      expect(github_fetcher.dependency_prs_merged_yesterday[:total]).to eq(0)
+    end
+  end
+
+  describe "#list_pull_requests API usage" do
+    let(:use_labels) { false }
+
+    it "makes no per-PR REST calls" do
+      %i[pull_request issue_comments get].each do |method|
+        expect(fake_octokit_client).not_to receive(method)
+      end
+
+      expect(github_fetcher.list_pull_requests.size).to eq(3)
+    end
+
+    it "makes one GraphQL call per repo that has PRs" do
+      github_fetcher.list_pull_requests
+
+      expect(fake_octokit_client).to have_received(:post).with("/graphql", kind_of(String)).exactly(3).times
+    end
+
+    it "batches PRs for a repo into groups of #{GithubFetcher::GRAPHQL_BATCH_SIZE}" do
+      prs = (1..(GithubFetcher::GRAPHQL_BATCH_SIZE + 1)).map do |number|
+        double(Sawyer::Resource, number:, base: double(Sawyer::Resource, repo: double(Sawyer::Resource, name: "whitehall")))
+      end
+      allow(fake_octokit_client).to receive(:post).and_return({ data: { repository: {} } })
+
+      github_fetcher.send(:fetch_pr_details, prs, "id")
+
+      expect(fake_octokit_client).to have_received(:post).twice
+    end
+
+    it "uses defaults for PRs in a batch that fails, rather than dropping them" do
+      allow(fake_octokit_client).to receive(:post).with("/graphql", kind_of(String)).and_raise(StandardError, "boom")
+
+      expect(github_fetcher.list_pull_requests).to all(include(comments_count: 0, thumbs_up: 0, approved: false, marked_ready_for_review_at: nil))
+    end
+
+    context "when only dependency PRs are wanted" do
+      subject(:github_fetcher) { described_class.new(team, dependency_prs: true) }
+
+      let(:dependabot_pr) do
+        double(Sawyer::Resource,
+               user: double(Sawyer::Resource, login: "dependabot[bot]"),
+               title: "Bump rails from 7.0.0 to 7.0.1",
+               html_url: "https://github.com/alphagov/whitehall/pull/1",
+               number: 1,
+               created_at: "2015-07-17 01:00:44 UTC",
+               updated_at: "2015-07-17 01:00:44 UTC",
+               draft: false,
+               head: double(Sawyer::Resource, ref: "dependabot/bundler/rails-7.0.1"),
+               base: double(Sawyer::Resource, repo: double(Sawyer::Resource, name: "whitehall")),
+               labels: [])
+      end
+      let(:graphql_prs) do
+        { 1 => { comments: { totalCount: 0, nodes: [] }, reviewThreads: { nodes: [] }, approvals: { totalCount: 0 }, readyForReview: { nodes: [] } } }
+      end
+
+      before do
+        allow(fake_octokit_client).to receive(:pull_requests).with(
+          "alphagov/whitehall", { state: :open, sort: :updated, direction: :desc, per_page: 50 }
+        ).and_return([pull_2266, dependabot_pr])
+      end
+
+      it "only fetches details for the dependency PRs" do
+        queries = []
+        allow(fake_octokit_client).to receive(:post).with("/graphql", kind_of(String)) do |_path, body|
+          queries << JSON.parse(body)["query"]
+          { data: { repository: { pr_1: graphql_prs[1] } } }
+        end
+
+        titles = github_fetcher.list_pull_requests.map { |pr| pr[:title] }
+
+        expect(titles).to eq(["Bump rails from 7.0.0 to 7.0.1"])
+        expect(queries.size).to eq(1)
+        expect(queries.first).to include("pr_1:")
+        expect(queries.first).not_to include("pr_2266:")
+      end
     end
   end
 
