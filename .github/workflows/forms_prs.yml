@@ -7,7 +7,6 @@ on:
 
 env:
   SEAL_ORGANISATION: govuk-forms
-  GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
   SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
 
 jobs:
@@ -22,8 +21,20 @@ jobs:
         with:
           bundler-cache: true
 
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.GOVUK_FORMS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GOVUK_FORMS_APP_PRIVATE_KEY }}
+          owner: govuk-forms
+          permission-pull-requests: read
+          permission-issues: read
+
       - name: Seal PRs
         id: seal_prs
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
         run: ./bin/seal_runner.rb seal_prs
 
       - if: ${{ failure() }}
